@@ -1,0 +1,26 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Datasets and generated data
+data/
+data_chbmit/
+demo_data/
+uploads/
+resampled_quick/
+results/
+neurognn_checkpoints/
+
+# Experiment tracking
+wandb/
+
+# Logs
+*.log
+
+# IDE settings
+.vscode/
+.env
