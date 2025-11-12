@@ -1763,6 +1763,50 @@
              loadHistory();
              updateAnalytics();
              setupEventListeners();
+             loadTrendData();
+
+            const initDetection = () => {
+                setupFileUpload();
+                setupBatchUpload();
+                updateAnalytics();
+                if (typeof Chart !== 'undefined') initializeDetectionChart();
+            };
+
+            switch (pageTarget) {
+                case 'detection':
+                case 'home':
+                    initDetection();
+                    const det = document.getElementById('detection');
+                    if (det) det.scrollIntoView({ behavior: 'instant', block: 'start' });
+                    break;
+                case 'ai-assistant':
+                    const ai = document.getElementById('ai-assistant');
+                    if (ai) ai.scrollIntoView({ behavior: 'instant', block: 'start' });
+                    break;
+                case 'analytics':
+                    updateAnalytics();
+                    if (typeof Chart !== 'undefined') initializeDetectionChart();
+                    const analytics = document.getElementById('detectionChart');
+                    if (analytics) analytics.scrollIntoView({ behavior: 'instant', block: 'start' });
+                    break;
+                case 'settings':
+                    const sett = document.getElementById('settings');
+                    if (sett) sett.scrollIntoView({ behavior: 'instant', block: 'start' });
+                    break;
+            }
+
+            // Detect AI availability and adapt chat UI
+            fetch('/api/system/status')
+                .then(r => r.json())
+                .then(s => {
+                    try {
+                        const available = !!(s && s.status && s.status.ai_service && s.status.ai_service.gemini_available);
+                        const chatInput = document.getElementById('chatInput');
+                        if (!available && chatInput) {
+                            chatInput.placeholder = 'Local assistant active (no API key). Type a health or EEG question...';
+                        }
+                    } catch(_e) {}
+                }).catch(()=>{});
          });
 
         function checkModelStatus() {
@@ -1924,6 +1968,24 @@
                     if (sett) sett.scrollIntoView({ behavior: 'instant', block: 'start' });
                     break;
             }
+
+            // Detect AI availability and adapt chat UI
+            fetch('/api/system/status')
+                .then(r => r.json())
+                .then(s => {
+                    try {
+                        const available = !!(s && s.status && s.status.ai_service && s.status.ai_service.gemini_available);
+                        if (!available) {
+                            const chatInput = document.getElementById('chatInput');
+                            const sendBtn = document.querySelector('button[onclick="sendChatMessage()"]');
+                            if (chatInput) {
+                                chatInput.placeholder = 'Local assistant active (no API key). Type your question…';
+                                chatInput.disabled = false;
+                            }
+                            if (sendBtn) sendBtn.disabled = false;
+                        }
+                    } catch(_e) {}
+                }).catch(()=>{});
         });
 
         function setupBatchUpload() {
@@ -2427,7 +2489,7 @@
                             <br><small class="text-muted">${new Date(item.timestamp).toLocaleString()}</small>
                         </div>
                         <div class="col-md-3">
-                            <span class="badge ${item.classification === 'SEIZURE' ? 'bg-danger' : 'bg-success'}">
+                            <span class="badge ${item.classification === 'SEIZURE' ? 'bg-danger' : (item.classification === 'BORDERLINE' ? 'bg-warning text-dark' : 'bg-success')}">
                                 ${item.classification}
                             </span>
                             <br><small>Probability: ${(item.seizure_probability * 100).toFixed(1)}%</small>
@@ -2457,9 +2519,12 @@
             let filteredHistory = analysisHistory.filter(item => {
                 const matchesSearch = item.filename.toLowerCase().includes(searchTerm) ||
                                     new Date(item.timestamp).toLocaleString().toLowerCase().includes(searchTerm);
+                
+                // Use robust classification matching
+                const cls = String(item.classification || '').trim().toUpperCase();
                 const matchesFilter = filterValue === 'all' || 
-                                    (filterValue === 'seizure' && item.classification === 'SEIZURE') ||
-                                    (filterValue === 'normal' && item.classification === 'NORMAL');
+                                    (filterValue === 'seizure' && cls === 'SEIZURE') ||
+                                    (filterValue === 'normal' && cls === 'NORMAL');
                 
                 return matchesSearch && matchesFilter;
             });
@@ -2497,11 +2562,20 @@
         }
 
         function addToHistory(filename, data) {
+            // Normalize classification to ensure consistency (uppercase, trimmed)
+            const normalizedClassification = String(data.classification || 'NORMAL').trim().toUpperCase();
+            
+            // Ensure classification is one of the valid values
+            const validClassifications = ['SEIZURE', 'NORMAL', 'BORDERLINE'];
+            const classification = validClassifications.includes(normalizedClassification) 
+                ? normalizedClassification 
+                : 'NORMAL'; // Default to NORMAL if invalid
+            
             const historyItem = {
                 filename: filename,
                 timestamp: Date.now(),
                 seizure_probability: data.seizure_probability,
-                classification: data.classification,
+                classification: classification,
                 confidence: data.confidence,
                 data_shape: data.data_shape
             };
@@ -2516,6 +2590,14 @@
 
         function updateAnalytics() {
             try {
+                // Reload analysisHistory from localStorage to ensure we have the latest data
+                try {
+                    const storedHistory = JSON.parse(localStorage.getItem('analysisHistory') || '[]');
+                    analysisHistory = storedHistory;
+                } catch(e) {
+                    console.warn('Error loading analysisHistory in updateAnalytics:', e);
+                }
+                
                 // Update processing stats
                 const totalProcessedElement = document.getElementById('totalProcessed');
                 const avgProcessingTimeElement = document.getElementById('avgProcessingTime');
@@ -2535,7 +2617,10 @@
 
                 // Calculate detection rate
                 if (detectionRateElement && analysisHistory.length > 0) {
-                    const seizureCount = analysisHistory.filter(item => item.classification === 'SEIZURE').length;
+                    const seizureCount = analysisHistory.filter(item => {
+                        const cls = String(item.classification || '').trim().toUpperCase();
+                        return cls === 'SEIZURE';
+                    }).length;
                     const detectionRate = ((seizureCount / analysisHistory.length) * 100).toFixed(1);
                     detectionRateElement.textContent = detectionRate + '%';
                 }
@@ -2626,28 +2711,46 @@
             }
 
             try {
-                // If we have a recent analysis, visualize seizure vs non‑seizure proportion
-                if (window.lastAnalysis && (window.lastAnalysis.seizure_probability !== undefined)) {
-                    const prob = Math.max(0, Math.min(1, parseFloat(window.lastAnalysis.seizure_probability || 0)));
-                    // Map to donut segments: [non‑seizure, borderline (unused here), seizure]
-                    const data = [1 - prob, 0, prob];
-                    detectionChart.data.datasets[0].data = data;
+                // Reload analysisHistory from localStorage to ensure we have the latest data
+                try { 
+                    const storedHistory = JSON.parse(localStorage.getItem('analysisHistory') || '[]');
+                    // Update global variable to keep it in sync
+                    analysisHistory = storedHistory;
+                } catch(e) {
+                    console.warn('Error loading analysisHistory from localStorage:', e);
+                }
+                
+                // Count classifications with robust matching (handle case, whitespace, etc.)
+                const normalCount = analysisHistory.filter(item => {
+                    const cls = String(item.classification || '').trim().toUpperCase();
+                    return cls === 'NORMAL';
+                }).length;
+                
+                const borderlineCount = analysisHistory.filter(item => {
+                    const cls = String(item.classification || '').trim().toUpperCase();
+                    return cls === 'BORDERLINE';
+                }).length;
+                
+                const seizureCount = analysisHistory.filter(item => {
+                    const cls = String(item.classification || '').trim().toUpperCase();
+                    return cls === 'SEIZURE';
+                }).length;
+                
+                const total = normalCount + borderlineCount + seizureCount;
+
+                if (total > 0) {
+                    detectionChart.data.datasets[0].data = [normalCount, borderlineCount, seizureCount];
                     detectionChart.data.labels = ['Normal EEG', 'Borderline', 'Seizure Detected'];
                     detectionChart.update();
+                    console.log('Detection chart updated from history:', { normalCount, borderlineCount, seizureCount, total });
                     return;
                 }
 
-                // Otherwise, summarize history for proportions across all processed files
-                try { analysisHistory = JSON.parse(localStorage.getItem('analysisHistory') || '[]'); } catch(e) {}
-                const normalCount = analysisHistory.filter(item => item.classification === 'NORMAL').length;
-                const borderlineCount = analysisHistory.filter(item => item.classification === 'BORDERLINE').length;
-                const seizureCount = analysisHistory.filter(item => item.classification === 'SEIZURE').length;
-                const total = normalCount + borderlineCount + seizureCount;
-
-                detectionChart.data.datasets[0].data = total > 0 ? [normalCount, borderlineCount, seizureCount] : [0, 0, 0];
-                detectionChart.data.labels = ['Normal EEG', 'Borderline', 'Seizure Detected'];
-                detectionChart.update();
-                console.log('Detection chart updated');
+                // If no history yet, show empty chart
+                detectionChart.data.datasets[0].data = [0, 0, 0];
+                    detectionChart.data.labels = ['Normal EEG', 'Borderline', 'Seizure Detected'];
+                    detectionChart.update();
+                console.log('Detection chart reset - no history available');
             } catch (error) {
                 console.error('Error updating detection chart:', error);
             }
@@ -2674,8 +2777,14 @@
         function exportAnalytics(format) {
             const data = {
                 totalProcessed: analysisHistory.length,
-                normalCount: analysisHistory.filter(item => item.classification === 'NORMAL').length,
-                seizureCount: analysisHistory.filter(item => item.classification === 'SEIZURE').length,
+                normalCount: analysisHistory.filter(item => {
+                    const cls = String(item.classification || '').trim().toUpperCase();
+                    return cls === 'NORMAL';
+                }).length,
+                seizureCount: analysisHistory.filter(item => {
+                    const cls = String(item.classification || '').trim().toUpperCase();
+                    return cls === 'SEIZURE';
+                }).length,
                 averageConfidence: analysisHistory.length > 0 ? 
                     analysisHistory.reduce((sum, item) => sum + item.confidence, 0) / analysisHistory.length : 0,
                 history: analysisHistory,
@@ -3174,6 +3283,9 @@
                     if (data.classification === 'SEIZURE') {
                         classificationDiv.className = 'alert alert-danger';
                         classificationDiv.innerHTML = '<i class="fas fa-exclamation-triangle"></i> SEIZURE DETECTED';
+                    } else if (data.classification === 'BORDERLINE') {
+                        classificationDiv.className = 'alert alert-warning';
+                        classificationDiv.innerHTML = '<i class="fas fa-exclamation-circle"></i> BORDERLINE EEG';
                     } else {
                         classificationDiv.className = 'alert alert-success';
                         classificationDiv.innerHTML = '<i class="fas fa-check-circle"></i> NORMAL EEG';
@@ -3909,19 +4021,42 @@
                     </div>
                     <div class="card-body">
                         <h6>Recommended Plots:</h6>
-                        <div class="row">
+                        <div class="row g-3">
                             ${insights.recommended_plots?.map(plot => `
                                 <div class="col-md-4">
-                                    <div class="alert alert-info">
-                                        <i class="fas fa-chart-${plot === 'time_series' ? 'line' : plot === 'spectrogram' ? 'area' : 'bar'}"></i>
+                                    <button class="btn btn-info w-100 text-start" onclick="handleRecommendedPlot('${plot}')">
+                                        <i class="fas fa-chart-line" style="width:18px"></i>
                                         ${plot.replace('_', ' ').toUpperCase()}
-                                    </div>
+                                    </button>
                                 </div>
                             `).join('') || '<div class="col-12"><p>No specific recommendations available</p></div>'}
                         </div>
                     </div>
                 </div>
             `;
+        }
+
+        function handleRecommendedPlot(plotType) {
+            // Scroll to EEG visualization section
+            const eegSection = document.getElementById('eegPlot');
+            if (eegSection) {
+                eegSection.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+
+            // For now, always render the time‑series. Show a tip for others.
+            if (plotType === 'time_series') {
+                if (currentEEGData) createEEGVisualization(currentEEGData);
+                return;
+            }
+            if (plotType === 'spectrogram' || plotType === 'channel_comparison') {
+                // Display a small notice until specialized plots are added
+                const container = document.getElementById('insightsResults');
+                const note = document.createElement('div');
+                note.className = 'alert alert-secondary mt-3';
+                note.textContent = 'Specialized plot coming soon. Showing time‑series view for now.';
+                container.appendChild(note);
+                if (currentEEGData) createEEGVisualization(currentEEGData);
+            }
         }
 
         function displayClinicalReport(report) {
@@ -3939,6 +4074,47 @@
                     </div>
                 </div>
             `;
+        }
+
+        function formatAIInsights(text) {
+            if (!text || text === 'No insights available') {
+                return '<p class="text-muted mb-0">' + text + '</p>';
+            }
+            
+            // Handle HTML already formatted text
+            if (text.includes('<') && text.includes('>')) {
+                return text;
+            }
+            
+            // Convert markdown-style formatting to HTML for better readability
+            let formatted = text
+                // Convert **bold** headers to <strong> tags with larger font
+                .replace(/\*\*(.+?)\*\*/g, '<strong style="font-size: 1.05em; display: block; margin-top: 0.75rem; margin-bottom: 0.5rem; color: #0d6efd;">$1</strong>')
+                // Convert bullet points (• or -) to proper list items
+                .replace(/^[•\-\*]\s+(.+)$/gm, '<li style="margin-bottom: 0.25rem;">$1</li>')
+                // Convert numbered lists
+                .replace(/^\d+\.\s+(.+)$/gm, '<li style="margin-bottom: 0.25rem;">$1</li>')
+                // Split by double newlines to create paragraphs
+                .split(/\n\n+/)
+                .map(para => {
+                    para = para.trim();
+                    if (!para) return '';
+                    
+                    // If paragraph contains list items, wrap in <ul>
+                    if (para.includes('<li>')) {
+                        return '<ul class="mb-3" style="padding-left: 1.5rem; list-style-type: disc;">' + para + '</ul>';
+                    }
+                    // Otherwise, wrap in <p> tag
+                    return '<p class="mb-2" style="line-height: 1.6;">' + para + '</p>';
+                })
+                .filter(p => p.length > 0)
+                .join('');
+            
+            // Clean up any nested list issues
+            formatted = formatted.replace(/<\/ul>\s*<ul class="mb-3" style="padding-left: 1.5rem; list-style-type: disc;">/g, '');
+            
+            // Ensure we have valid HTML
+            return formatted || '<p class="mb-0" style="line-height: 1.6;">' + text.replace(/\n/g, '<br>') + '</p>';
         }
 
         function displayTrendAnalysis(trendAnalysis) {
@@ -3965,8 +4141,8 @@
                             </div>
                             <div class="col-md-6">
                                 <h6>AI Insights</h6>
-                                <div class="alert alert-info">
-                                    <small>${trendAnalysis.ai_insights || 'No insights available'}</small>
+                                <div class="alert alert-info" style="max-height: 400px; overflow-y: auto; font-size: 0.95rem; line-height: 1.6;">
+                                    ${formatAIInsights(trendAnalysis.ai_insights || 'No insights available')}
                                 </div>
                             </div>
                         </div>

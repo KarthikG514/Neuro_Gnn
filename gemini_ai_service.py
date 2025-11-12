@@ -637,21 +637,36 @@ class GeminiAIService:
                 'time_span_days': (max(timestamps) - min(timestamps)) / (24 * 3600)
             }
             
-            # Generate AI insights on trends
+            # Generate AI insights on trends - Request concise, human-readable format
             trend_prompt = f"""
-            Analyze these EEG trend data and provide clinical insights:
+            Analyze these EEG trend data and provide CLEAR, CONCISE clinical insights in plain language.
+            Keep responses SHORT and EASY TO UNDERSTAND. Use bullet points and short paragraphs.
             
-            Seizure Probability Trend: {trend_analysis['seizure_probability_trend']}
-            Average Seizure Probability: {trend_analysis['average_seizure_probability']:.3f}
-            Confidence Trend: {trend_analysis['confidence_trend']}
-            Total Analyses: {trend_analysis['total_analyses']}
-            Time Span: {trend_analysis['time_span_days']:.1f} days
+            Data Summary:
+            - Seizure Probability Trend: {trend_analysis['seizure_probability_trend']}
+            - Average Seizure Probability: {trend_analysis['average_seizure_probability']:.3f} ({trend_analysis['average_seizure_probability']*100:.1f}%)
+            - Confidence Trend: {trend_analysis['confidence_trend']}
+            - Total Analyses: {trend_analysis['total_analyses']}
+            - Time Span: {trend_analysis['time_span_days']:.1f} days
             
-            Provide insights on:
-            1. Clinical significance of the trends
-            2. Treatment implications
-            3. Monitoring recommendations
-            4. Prognostic considerations
+            Format your response as follows:
+            
+            **Overall Summary** (1-2 sentences)
+            [Brief summary of what the trends mean]
+            
+            **What This Means** (2-3 bullet points)
+            • [Key point 1]
+            • [Key point 2]
+            • [Key point 3]
+            
+            **Treatment Status** (1-2 sentences)
+            [What the trends suggest about current treatment]
+            
+            **Next Steps** (2-3 bullet points)
+            • [Action item 1]
+            • [Action item 2]
+            
+            Keep each section brief. Use simple language. Avoid medical jargon when possible.
             """
             
             ai_trend_response = self.text_model.generate_content(trend_prompt)

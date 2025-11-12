@@ -22,7 +22,7 @@ try:
     import seaborn
     HAS_GEMINI = True
 except ImportError as e:
-    print(f"⚠️ Gemini AI Service not available - running in basic mode: {e}")
+    print(f"[Warning] Gemini AI Service not available - running in basic mode: {e}")
     HAS_GEMINI = False
     # Define a placeholder class
     class EEGAnalysisResult:
@@ -37,6 +37,7 @@ try:
 except Exception:
     pass
 import pickle
+import io
 
 app = Flask(__name__)
 # Configure logging
@@ -54,17 +55,105 @@ ai_service = None
 if HAS_GEMINI:
     try:
         ai_service = GeminiAIService()
-        print("✅ Gemini AI Service initialized successfully")
-        print("   🧠 AI features are now available!")
+        print("Gemini AI Service initialized successfully")
+        print("   AI features are now available!")
     except Exception as e:
-        print(f"⚠️  Gemini AI Service initialization failed: {e}")
+        print(f"[Warning] Gemini AI Service initialization failed: {e}")
         print("   AI features will be disabled. To enable:")
         print("   1. Get API key from: https://makersuite.google.com/app/apikey")
         print("   2. Set environment variable: GEMINI_API_KEY=your_key")
 else:
-    print("   🔄 Running without AI features - basic functionality only")
+    print("   Running without AI features - basic functionality only")
     print("   3. Or run: python setup_gemini.py")
     ai_service = None
+
+# Feature flag: enable AI analysis during /api/analyze (disabled by default for speed)
+ENABLE_AI_ANALYSIS = os.getenv('ENABLE_AI_ANALYSIS', '0') == '1'
+
+def json_safe(obj):
+    """Recursively convert numpy/Path types to JSON‑serializable Python types.
+
+    This prevents failures like: Object of type int64 is not JSON serializable.
+    """
+    try:
+        import numpy as _np
+    except Exception:
+        _np = None
+
+    if obj is None:
+        return None
+    # Basic primitives
+    if isinstance(obj, (bool, int, float, str)):
+        return obj
+    # Paths
+    if isinstance(obj, (Path,)):
+        return str(obj)
+    # Numpy scalars
+    if _np is not None and isinstance(obj, (_np.generic,)):
+        return obj.item()
+    # Numpy arrays
+    if _np is not None and isinstance(obj, _np.ndarray):
+        return obj.tolist()
+    # Lists / tuples
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(x) for x in obj]
+    # Dicts
+    if isinstance(obj, dict):
+        return {str(json_safe(k)): json_safe(v) for k, v in obj.items()}
+    # Sets
+    if isinstance(obj, (set, frozenset)):
+        return [json_safe(x) for x in obj]
+    # Fallback to string for unknown types
+    try:
+        return str(obj)
+    except Exception:
+        return None
+
+
+def generate_local_chat_response(user_message: str, context: dict | None) -> str:
+    """Lightweight, offline fallback assistant for AI chat.
+
+    Provides safe, generic guidance and, when available, summarizes the latest
+    analysis context. This enables the chat feature without external APIs.
+    """
+    message = (user_message or '').strip().lower()
+    lines = []
+
+    # Header
+    lines.append("AI Assistant (local mode): I'll provide general education and safety tips.")
+
+    # Include current analysis context if present
+    try:
+        analysis = (context or {}).get('current_analysis') if isinstance(context, dict) else None
+        if analysis:
+            try:
+                prob = float(analysis.get('seizure_probability', 0))
+            except Exception:
+                prob = 0.0
+            cls = str(analysis.get('classification', '')).upper()
+            conf = analysis.get('confidence', 'N/A')
+            lines.append(f"Current analysis: class={cls}, seizure probability={prob:.3f}, confidence={conf}.")
+            if cls == 'SEIZURE' or prob >= 0.7:
+                lines.append("If seizure activity is suspected, seek medical evaluation promptly and ensure safety (side-lying position, clear surroundings).")
+            elif cls == 'BORDERLINE' or 0.3 < prob < 0.7:
+                lines.append("Borderline EEG: consider follow‑up testing and correlation with clinical symptoms.")
+            else:
+                lines.append("Normal-range EEG segment: continue monitoring and clinical correlation as needed.")
+    except Exception:
+        pass
+
+    # Simple intent heuristics
+    if any(k in message for k in ['med', 'drug', 'treatment']):
+        lines.append("I cannot prescribe medicines. Typical management is clinician‑directed; discuss antiepileptic therapy with your neurologist.")
+    if any(k in message for k in ['what is', 'explain', 'meaning', 'interpret']):
+        lines.append("EEG measures electrical activity across scalp electrodes. Seizure patterns often show rhythmic spikes with evolving frequency and amplitude.")
+    if any(k in message for k in ['safety', 'emergency', 'first aid']):
+        lines.append("Safety: protect from injury, do not place objects in mouth, time the event; call emergency services if seizure lasts >5 minutes or repeats.")
+    if not any(len(l) for l in lines[1:]):
+        lines.append("Ask about EEG results, seizure warning signs, or follow‑up steps.")
+
+    lines.append("Disclaimer: Educational information only; not a medical diagnosis.")
+    return "\n\n".join(lines)
 
 def cleanup_old_files():
     """Clean up old uploaded files to prevent accumulation."""
@@ -199,7 +288,7 @@ def simulate_inference(data):
     """Simulate model inference (replace with actual model call)."""
     try:
         # Simulate processing time
-        time.sleep(0.5)
+        time.sleep(0.05)
         
         # Generate realistic seizure probability based on data characteristics
         data_variance = np.var(data)
@@ -281,15 +370,14 @@ def analyze_eeg():
         if not allowed_file(file.filename):
             return jsonify({'error': 'Invalid file type. Please upload HDF5 (.h5) files only.'}), 400
         
-        # Save uploaded file temporarily with unique name
-        import uuid
-        unique_filename = f"{uuid.uuid4().hex}_{secure_filename(file.filename)}"
-        filepath = os.path.join(app.config['UPLOAD_FOLDER'], unique_filename)
-        file.save(filepath)
-        
+        # Read HDF5 entirely in-memory to avoid disk I/O
+        file_bytes = file.read()
+        if not file_bytes:
+            return jsonify({'error': 'Uploaded file is empty'}), 400
+
         try:
             # Load and process data
-            with h5py.File(filepath, 'r') as hf:
+            with h5py.File(io.BytesIO(file_bytes), 'r') as hf:
                 if 'clip' not in hf:
                     return jsonify({'error': 'No "clip" dataset found in the file'}), 400
                 
@@ -347,7 +435,7 @@ def analyze_eeg():
                     print(f"Warning: could not compute channel scores: {e}")
                 
                 # Add AI-powered analysis if available
-                if ai_service:
+                if ai_service and ENABLE_AI_ANALYSIS:
                     try:
                         # Create EEG analysis result object
                         eeg_result = EEGAnalysisResult(
@@ -369,34 +457,22 @@ def analyze_eeg():
                         
                         # Perform AI analysis
                         ai_analysis = ai_service.analyze_eeg_with_ai(eeg_result, patient_context)
-                        result['ai_analysis'] = ai_analysis
+                        result['ai_analysis'] = json_safe(ai_analysis)
                         
                         # Generate clinical report
-                        clinical_report = ai_service.generate_clinical_report(eeg_result, ai_analysis['ai_analysis'], patient_context)
-                        result['clinical_report'] = clinical_report
+                        clinical_report = ai_service.generate_clinical_report(eeg_result, result['ai_analysis'] if isinstance(result['ai_analysis'], dict) else ai_analysis, patient_context)
+                        result['clinical_report'] = json_safe(clinical_report)
                         
                     except Exception as ai_error:
                         print(f"AI analysis error: {ai_error}")
                         result['ai_analysis'] = {'error': 'AI analysis temporarily unavailable'}
                 else:
-                    result['ai_analysis'] = {'error': 'AI service not available'}
-                
-                # Clean up
-                try:
-                    if os.path.exists(filepath):
-                        os.unlink(filepath)
-                except Exception as cleanup_error:
-                    print(f"Warning: Could not delete {filepath}: {cleanup_error}")
+                    # Fast path default: do not run AI during analysis
+                    result['ai_analysis'] = {'note': 'AI disabled for fast analysis', 'enabled': False}
                 
                 return jsonify(result)
                 
         except Exception as e:
-            # Clean up on error
-            try:
-                if os.path.exists(filepath):
-                    os.unlink(filepath)
-            except Exception as cleanup_error:
-                print(f"Warning: Could not delete {filepath}: {cleanup_error}")
             raise e
             
     except Exception as e:
@@ -768,13 +844,19 @@ def system_status():
 def ai_chat():
     """Chat with AI assistant for EEG-related questions."""
     if not ai_service:
+        # Local offline assistant
+        data = request.get_json(silent=True) or {}
+        user_message = data.get('message', '')
+        context = data.get('context', {})
+        reply = generate_local_chat_response(user_message, context)
         return jsonify({
-            'success': False,
-            'error': 'AI service not available',
-            'response': 'AI features are currently unavailable. Please use the standard NeuroGNN analysis features.',
+            'success': True,
+            'response': reply,
+            'timestamp': time.time(),
+            'ai_available': False,
             'fallback': True
-        }), 503
-    
+        })
+
     try:
         data = request.get_json()
         user_message = data.get('message', '')
@@ -805,7 +887,20 @@ def ai_chat():
 def get_visualization_insights():
     """Get AI-powered visualization insights for EEG data."""
     if not ai_service:
-        return jsonify({'error': 'AI service not available'}), 503
+        # Return helpful defaults instead of an error
+        return jsonify({
+            'success': True,
+            'insights': {
+                'recommendations': [
+                    'Use a 19‑channel heatmap (channels × time).',
+                    'Plot top-3 channels by variance for quick review.',
+                    'Overlay seizure probability timeline.',
+                ],
+                'notes': 'AI suggestions are limited because the AI service is not configured.',
+                'ai_available': False
+            },
+            'timestamp': time.time()
+        })
     
     try:
         data = request.get_json()
@@ -818,7 +913,7 @@ def get_visualization_insights():
         
         return jsonify({
             'success': True,
-            'insights': insights,
+            'insights': json_safe(insights),
             'timestamp': time.time()
         })
         
@@ -829,7 +924,19 @@ def get_visualization_insights():
 def get_treatment_suggestions():
     """Get AI-powered treatment suggestions based on EEG analysis."""
     if not ai_service:
-        return jsonify({'error': 'AI service not available'}), 503
+        # Provide safe, generic placeholders instead of an error
+        return jsonify({
+            'success': True,
+            'suggestions': [
+                {
+                    'title': 'General clinical caution',
+                    'detail': 'Consult a neurologist for any suspected seizure activity. '
+                              'This app provides research‑grade analysis only.'
+                }
+            ],
+            'ai_available': False,
+            'timestamp': time.time()
+        })
     
     try:
         data = request.get_json()
@@ -849,7 +956,7 @@ def get_treatment_suggestions():
         
         return jsonify({
             'success': True,
-            'suggestions': suggestions,
+            'suggestions': json_safe(suggestions),
             'timestamp': time.time()
         })
         
@@ -860,7 +967,62 @@ def get_treatment_suggestions():
 def analyze_trends():
     """Analyze trends across multiple EEG analyses."""
     if not ai_service:
-        return jsonify({'error': 'AI service not available'}), 503
+        # Return a deterministic baseline summary with readable format
+        try:
+            data = request.get_json()
+            historical_data = data.get('historical_results', [])
+            
+            if historical_data:
+                # Calculate basic trends
+                seizure_probs = [item.get('seizure_probability', 0.0) for item in historical_data]
+                timestamps = [item.get('timestamp', time.time()) for item in historical_data]
+                
+                avg_prob = sum(seizure_probs) / len(seizure_probs) if seizure_probs else 0.0
+                trend = 'decreasing' if seizure_probs[-1] < seizure_probs[0] else 'increasing' if len(seizure_probs) > 1 else 'stable'
+                time_span = (max(timestamps) - min(timestamps)) / (24 * 3600) if len(timestamps) > 1 else 0
+                
+                # Generate simple, readable insights
+                insights = f"""**Overall Summary**
+Your seizure probability shows a {trend} trend over the monitoring period.
+
+**What This Means**
+• Average seizure probability: {avg_prob*100:.1f}%
+• Total analyses: {len(historical_data)}
+• Monitoring period: {time_span:.1f} days
+
+**Next Steps**
+• Continue regular monitoring as recommended by your healthcare provider
+• Share these results with your neurologist during your next visit
+• Keep track of any seizure events or changes in symptoms"""
+            else:
+                insights = "No historical data available for trend analysis."
+            
+            return jsonify({
+                'success': True,
+                'trend_analysis': {
+                    'trend_statistics': {
+                        'seizure_probability_trend': trend if historical_data else 'N/A',
+                        'average_seizure_probability': avg_prob if historical_data else 0.0,
+                        'total_analyses': len(historical_data),
+                        'time_span_days': time_span if historical_data else 0
+                    },
+                    'ai_insights': insights,
+                    'recommendations': [],
+                    'ai_available': False
+                },
+                'timestamp': time.time()
+            })
+        except:
+            return jsonify({
+                'success': True,
+                'trend_analysis': {
+                    'trend_statistics': {},
+                    'ai_insights': 'Limited trend analysis available. AI service is not configured.',
+                    'recommendations': [],
+                    'ai_available': False
+                },
+                'timestamp': time.time()
+            })
     
     try:
         data = request.get_json()
@@ -885,7 +1047,7 @@ def analyze_trends():
         
         return jsonify({
             'success': True,
-            'trend_analysis': trend_analysis,
+            'trend_analysis': json_safe(trend_analysis),
             'timestamp': time.time()
         })
         
@@ -896,7 +1058,15 @@ def analyze_trends():
 def generate_ai_report():
     """Generate comprehensive AI-powered clinical report."""
     if not ai_service:
-        return jsonify({'error': 'AI service not available'}), 503
+        # Provide a concise template report to avoid UI error banners
+        return jsonify({
+            'success': True,
+            'report': {
+                'overview': 'AI report is unavailable because the AI service is not configured.',
+                'disclaimer': 'For clinical decisions, consult a licensed clinician.'
+            },
+            'timestamp': time.time()
+        })
     
     try:
         data = request.get_json()
@@ -917,7 +1087,7 @@ def generate_ai_report():
         
         return jsonify({
             'success': True,
-            'report': report,
+            'report': json_safe(report),
             'timestamp': time.time()
         })
         
@@ -928,6 +1098,8 @@ if __name__ == '__main__':
     # Initialize app start time for uptime tracking
     app.start_time = time.time()
     
-    print("🧠 Starting NeuroGNN Web Application...")
-    print("🌐 Open your browser and go to: http://localhost:5000")
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    print("Starting NeuroGNN Web Application...")
+    print("Open your browser and go to: http://localhost:5000")
+    # Run without the Flask auto-reloader to avoid request drops ("Failed to fetch")
+    # that can happen if watched dependencies change during analysis on Windows.
+    app.run(debug=False, host='0.0.0.0', port=5000, use_reloader=False, threaded=True)
